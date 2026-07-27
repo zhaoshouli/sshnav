@@ -1,0 +1,960 @@
+package ui
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
+	"github.com/zhaoshouli/sshm/internal/config"
+	"github.com/zhaoshouli/sshm/internal/history"
+	"github.com/zhaoshouli/sshm/internal/secret"
+	"github.com/zhaoshouli/sshm/internal/sshcmd"
+)
+
+type mode int
+
+const (
+	modeList mode = iota
+	modeSearch
+	modeForm
+	modeConfirm
+)
+
+type formKind int
+
+const (
+	formAdd formKind = iota
+	formEdit
+	formTemp // ad-hoc connect, not written to ssh config
+)
+
+type rowKind int
+
+const (
+	rowConfig rowKind = iota
+	rowHistory
+)
+
+type listRow struct {
+	kind   rowKind
+	cfgIx  int
+	histIx int
+	name   string
+	host   string
+	user   string
+	port   string
+	source string
+}
+
+type Model struct {
+	configPath string
+	home       string
+	doc        *config.Document
+	hist       *history.Store
+
+	rows   []listRow
+	cursor int
+	mode   mode
+	filter string
+	status string
+	statusID int // increments so stale clear timers don't wipe newer status
+	errMsg string
+	width  int
+	height int
+	shimmer int
+
+	formKind   formKind
+	formEditIx int // config host index, or history index for formTemp refill
+	inputs     []textinput.Model
+	focus      int
+	formErr    string
+	formFields []formField
+
+	confirmConfig bool // true=delete ssh config host; false=delete history
+	confirmIx     int
+}
+
+func New(configPath string) (*Model, error) {
+	home, _ := os.UserHomeDir()
+	doc, err := config.Load(configPath)
+	if err != nil {
+		return nil, err
+	}
+	histPath, err := history.DefaultPath()
+	if err != nil {
+		return nil, err
+	}
+	hist, err := history.Load(histPath)
+	if err != nil {
+		return nil, err
+	}
+	m := &Model{
+		configPath: configPath,
+		home:       home,
+		doc:        doc,
+		hist:       hist,
+	}
+	m.rebuildRows()
+	return m, nil
+}
+
+func (m *Model) Init() tea.Cmd {
+	return tea.Batch(textinput.Blink, shimmerTick())
+}
+
+type shimmerMsg struct{}
+type clearStatusMsg struct{ id int }
+
+func shimmerTick() tea.Cmd {
+	return tea.Tick(28*time.Millisecond, func(time.Time) tea.Msg {
+		return shimmerMsg{}
+	})
+}
+
+// setStatus shows a footer tip that auto-clears after 5 seconds.
+func (m *Model) setStatus(s string) tea.Cmd {
+	m.status = s
+	m.errMsg = ""
+	m.statusID++
+	id := m.statusID
+	return tea.Tick(5*time.Second, func(time.Time) tea.Msg {
+		return clearStatusMsg{id: id}
+	})
+}
+
+func (m *Model) reload() error {
+	doc, err := config.Load(m.configPath)
+	if err != nil {
+		return err
+	}
+	m.doc = doc
+	hist, err := history.Load(m.hist.Path)
+	if err != nil {
+		return err
+	}
+	m.hist = hist
+	m.rebuildRows()
+	return nil
+}
+
+func (m *Model) rebuildRows() {
+	q := strings.ToLower(strings.TrimSpace(m.filter))
+	m.rows = nil
+	for i, h := range m.doc.Hosts {
+		if q == "" || hostMatches(h, q) {
+			m.rows = append(m.rows, listRow{
+				kind:   rowConfig,
+				cfgIx:  i,
+				name:   h.DisplayName(),
+				host:   h.HostName,
+				user:   h.User,
+				port:   h.Port,
+				source: h.RelSource(m.home),
+			})
+		}
+	}
+	for i, e := range m.hist.Entries {
+		if q == "" || historyMatches(e, q) {
+			m.rows = append(m.rows, listRow{
+				kind:   rowHistory,
+				histIx: i,
+				name:   e.DisplayName(),
+				host:   e.HostName,
+				user:   e.User,
+				port:   e.Port,
+				source: historySource(e),
+			})
+		}
+	}
+	if m.cursor >= len(m.rows) {
+		m.cursor = len(m.rows) - 1
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+}
+
+func hostMatches(h config.Host, q string) bool {
+	blob := strings.ToLower(strings.Join([]string{
+		h.DisplayName(), h.HostName, h.User, h.Port, h.IdentityFile,
+	}, " "))
+	return strings.Contains(blob, q)
+}
+
+func historyMatches(e history.Entry, q string) bool {
+	blob := strings.ToLower(strings.Join([]string{
+		e.DisplayName(), e.HostName, e.User, e.Port, e.IdentityFile, "历史", "temp",
+	}, " "))
+	return strings.Contains(blob, q)
+}
+
+func historySource(e history.Entry) string {
+	if e.PasswordEnc != "" {
+		return "历史/密"
+	}
+	return "历史"
+}
+
+type sshDoneMsg struct{ err error }
+
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.resizeInputs()
+		return m, nil
+	case shimmerMsg:
+		if m.mode == modeList || m.mode == modeSearch {
+			m.shimmer++
+		}
+		return m, shimmerTick()
+	case clearStatusMsg:
+		if msg.id == m.statusID {
+			m.status = ""
+		}
+		return m, nil
+	case sshDoneMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			_ = m.reload()
+			return m, nil
+		}
+		_ = m.reload()
+		return m, m.setStatus("会话已结束")
+	case tea.KeyMsg:
+		switch m.mode {
+		case modeList:
+			return m.updateList(msg)
+		case modeSearch:
+			return m.updateSearch(msg)
+		case modeForm:
+			return m.updateForm(msg)
+		case modeConfirm:
+			return m.updateConfirm(msg)
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) moveCursor(delta int) {
+	if len(m.rows) == 0 {
+		return
+	}
+	m.cursor += delta
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	if m.cursor >= len(m.rows) {
+		m.cursor = len(m.rows) - 1
+	}
+	m.shimmer = 0
+}
+
+func (m *Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "q", "ctrl+c":
+		return m, tea.Quit
+	case "up", "k":
+		m.moveCursor(-1)
+	case "down", "j":
+		m.moveCursor(1)
+	case "home":
+		m.cursor = 0
+		m.shimmer = 0
+	case "end":
+		if len(m.rows) > 0 {
+			m.cursor = len(m.rows) - 1
+			m.shimmer = 0
+		}
+	case "/":
+		m.mode = modeSearch
+		m.errMsg = ""
+	case "a":
+		m.openForm(formAdd, -1)
+	case "t":
+		m.openForm(formTemp, -1)
+	case "e":
+		if len(m.rows) == 0 {
+			m.errMsg = "没有可编辑的条目"
+			return m, nil
+		}
+		row := m.rows[m.cursor]
+		if row.kind == rowConfig {
+			m.openForm(formEdit, row.cfgIx)
+		} else {
+			m.openForm(formTemp, row.histIx)
+		}
+	case "d":
+		if len(m.rows) == 0 {
+			m.errMsg = "没有可删除的条目"
+			return m, nil
+		}
+		row := m.rows[m.cursor]
+		m.confirmConfig = row.kind == rowConfig
+		if row.kind == rowConfig {
+			m.confirmIx = row.cfgIx
+		} else {
+			m.confirmIx = row.histIx
+		}
+		m.mode = modeConfirm
+		m.errMsg = ""
+	case "enter":
+		if len(m.rows) == 0 {
+			return m, nil
+		}
+		return m, m.connectRow(m.rows[m.cursor])
+	case "r":
+		if err := m.reload(); err != nil {
+			m.errMsg = err.Error()
+		} else {
+			m.errMsg = ""
+			return m, m.setStatus("已重新加载")
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modeList
+		return m, nil
+	case "ctrl+c":
+		return m, tea.Quit
+	case "enter":
+		if len(m.rows) > 0 {
+			return m, m.connectRow(m.rows[m.cursor])
+		}
+	case "up", "ctrl+k":
+		m.moveCursor(-1)
+	case "down", "ctrl+j":
+		m.moveCursor(1)
+	case "backspace":
+		if len(m.filter) > 0 {
+			r := []rune(m.filter)
+			m.filter = string(r[:len(r)-1])
+			m.rebuildRows()
+		}
+	default:
+		if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+			m.filter += string(msg.Runes)
+			m.rebuildRows()
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) resizeInputs() {
+	if len(m.inputs) == 0 {
+		return
+	}
+	w := m.panelWidth() - 24
+	if w < 20 {
+		w = 20
+	}
+	for i := range m.inputs {
+		m.inputs[i].Width = w
+	}
+}
+
+func (m *Model) openForm(kind formKind, ix int) {
+	m.formKind = kind
+	m.formEditIx = ix
+	m.formErr = ""
+	m.errMsg = ""
+
+	switch kind {
+	case formTemp:
+		m.formFields = tempFormFields
+	default:
+		m.formFields = configFormFields
+	}
+
+	m.inputs = make([]textinput.Model, len(m.formFields))
+	for i, f := range m.formFields {
+		ti := textinput.New()
+		ti.Prompt = ""
+		ti.PromptStyle = lipgloss.NewStyle()
+		ti.Placeholder = f.placeholder
+		ti.CharLimit = 256
+		if f.echoPassword {
+			ti.EchoMode = textinput.EchoPassword
+			ti.EchoCharacter = '•'
+		}
+		m.inputs[i] = ti
+	}
+	m.resizeInputs()
+
+	switch kind {
+	case formEdit:
+		if ix >= 0 && ix < len(m.doc.Hosts) {
+			h := m.doc.Hosts[ix]
+			m.inputs[0].SetValue(h.DisplayName())
+			m.inputs[1].SetValue(h.HostName)
+			m.inputs[2].SetValue(h.User)
+			m.inputs[3].SetValue(h.Port)
+			m.inputs[4].SetValue(h.IdentityFile)
+		}
+	case formTemp:
+		if ix >= 0 && ix < len(m.hist.Entries) {
+			e := m.hist.Entries[ix]
+			m.inputs[0].SetValue(e.Label)
+			m.inputs[1].SetValue(e.HostName)
+			m.inputs[2].SetValue(e.User)
+			m.inputs[3].SetValue(e.Port)
+			m.inputs[4].SetValue(e.IdentityFile)
+			// Never prefill plaintext password; hint if one is stored.
+			if e.PasswordEnc != "" {
+				m.inputs[5].Placeholder = "已加密保存（留空则保持原密码）"
+			}
+		}
+	}
+
+	m.focus = 0
+	if kind == formTemp {
+		m.focus = 1 // HostName first when label empty
+	}
+	m.inputs[m.focus].Focus()
+	m.mode = modeForm
+}
+
+func (m *Model) updateForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modeList
+		return m, nil
+	case "ctrl+c":
+		return m, tea.Quit
+	case "tab", "down":
+		m.inputs[m.focus].Blur()
+		m.focus = (m.focus + 1) % len(m.inputs)
+		m.inputs[m.focus].Focus()
+		return m, nil
+	case "shift+tab", "up":
+		m.inputs[m.focus].Blur()
+		m.focus = (m.focus - 1 + len(m.inputs)) % len(m.inputs)
+		m.inputs[m.focus].Focus()
+		return m, nil
+	case "enter":
+		return m.submitForm()
+	}
+	var cmd tea.Cmd
+	m.inputs[m.focus], cmd = m.inputs[m.focus].Update(msg)
+	return m, cmd
+}
+
+func (m *Model) submitForm() (tea.Model, tea.Cmd) {
+	if m.formKind == formTemp {
+		e := history.Entry{
+			Label:        strings.TrimSpace(m.inputs[0].Value()),
+			HostName:     strings.TrimSpace(m.inputs[1].Value()),
+			User:         strings.TrimSpace(m.inputs[2].Value()),
+			Port:         strings.TrimSpace(m.inputs[3].Value()),
+			IdentityFile: strings.TrimSpace(m.inputs[4].Value()),
+		}
+		if msg := e.Validate(); msg != "" {
+			m.formErr = msg
+			return m, nil
+		}
+		plainPass := m.inputs[5].Value() // may contain spaces; don't TrimSpace all passwords
+		if plainPass != "" {
+			key, err := secret.LoadOrCreateKey()
+			if err != nil {
+				m.formErr = "密钥初始化失败: " + err.Error()
+				return m, nil
+			}
+			enc, err := secret.Encrypt(key, plainPass)
+			if err != nil {
+				m.formErr = "密码加密失败: " + err.Error()
+				return m, nil
+			}
+			e.PasswordEnc = enc
+		}
+		if err := m.hist.Touch(e); err != nil {
+			m.formErr = err.Error()
+			return m, nil
+		}
+		// Reload entry (may have kept old password_enc).
+		_ = m.reload()
+		var saved history.Entry
+		for _, item := range m.hist.Entries {
+			if item.Key() == e.Key() {
+				saved = item
+				break
+			}
+		}
+		m.mode = modeList
+		m.errMsg = ""
+		return m, tea.Batch(
+			m.setStatus("临时连接 "+saved.DisplayName()),
+			m.connectHistory(saved),
+		)
+	}
+
+	h := config.Host{
+		Aliases:      config.ParseAliases(m.inputs[0].Value()),
+		HostName:     strings.TrimSpace(m.inputs[1].Value()),
+		User:         strings.TrimSpace(m.inputs[2].Value()),
+		Port:         strings.TrimSpace(m.inputs[3].Value()),
+		IdentityFile: strings.TrimSpace(m.inputs[4].Value()),
+	}
+	var err error
+	if m.formKind == formAdd {
+		err = m.doc.AddHost(h)
+	} else {
+		err = m.doc.UpdateHost(m.formEditIx, h)
+	}
+	if err != nil {
+		m.formErr = err.Error()
+		return m, nil
+	}
+	if err := m.reload(); err != nil {
+		m.errMsg = err.Error()
+		m.mode = modeList
+		return m, nil
+	}
+	msg := "已更新 " + h.DisplayName()
+	if m.formKind == formAdd {
+		msg = "已新增 " + h.DisplayName()
+	}
+	m.mode = modeList
+	return m, m.setStatus(msg)
+}
+
+func (m *Model) updateConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "y", "Y":
+		if m.confirmConfig {
+			h := m.doc.Hosts[m.confirmIx]
+			name := h.DisplayName()
+			if err := m.doc.DeleteHost(m.confirmIx); err != nil {
+				m.errMsg = err.Error()
+				m.mode = modeList
+				return m, nil
+			}
+			if err := m.reload(); err != nil {
+				m.errMsg = err.Error()
+				m.mode = modeList
+				return m, nil
+			}
+			m.mode = modeList
+			return m, m.setStatus("已删除配置 " + name)
+		}
+		name := m.hist.Entries[m.confirmIx].DisplayName()
+		if err := m.hist.Delete(m.confirmIx); err != nil {
+			m.errMsg = err.Error()
+			m.mode = modeList
+			return m, nil
+		}
+		m.rebuildRows()
+		m.mode = modeList
+		return m, m.setStatus("已删除历史 " + name)
+	case "n", "N", "esc":
+		m.mode = modeList
+	}
+	return m, nil
+}
+
+func (m *Model) connectRow(row listRow) tea.Cmd {
+	if row.kind == rowConfig {
+		h := m.doc.Hosts[row.cfgIx]
+		c := sshcmd.ConfigAlias(h.ConnectAlias())
+		return tea.ExecProcess(c, func(err error) tea.Msg {
+			return sshDoneMsg{err: err}
+		})
+	}
+	e := m.hist.Entries[row.histIx]
+	_ = m.hist.Touch(e) // bump to top / refresh last_used
+	return m.connectHistory(e)
+}
+
+func (m *Model) connectHistory(e history.Entry) tea.Cmd {
+	plain := ""
+	if e.PasswordEnc != "" {
+		key, err := secret.LoadOrCreateKey()
+		if err != nil {
+			return func() tea.Msg { return sshDoneMsg{err: fmt.Errorf("读取密钥失败: %w", err)} }
+		}
+		plain, err = secret.Decrypt(key, e.PasswordEnc)
+		if err != nil {
+			return func() tea.Msg { return sshDoneMsg{err: fmt.Errorf("密码解密失败: %w", err)} }
+		}
+	}
+	sess := sshcmd.DirectWithPassword(e.HostName, e.User, e.Port, e.IdentityFile, plain)
+	return tea.ExecProcess(sess.Cmd, func(err error) tea.Msg {
+		if sess.Cleanup != nil {
+			sess.Cleanup()
+		}
+		return sshDoneMsg{err: err}
+	})
+}
+
+type formField struct {
+	name         string
+	required     bool
+	placeholder  string
+	echoPassword bool
+}
+
+var configFormFields = []formField{
+	{name: "Host", required: true, placeholder: "别名，例如 myserver"},
+	{name: "HostName", required: true, placeholder: "IP 或域名"},
+	{name: "User", required: false, placeholder: "可选，默认用当前用户"},
+	{name: "Port", required: false, placeholder: "可选，默认 22"},
+	{name: "IdentityFile", required: false, placeholder: "可选，留空则自动选密钥"},
+}
+
+var tempFormFields = []formField{
+	{name: "Label", required: false, placeholder: "可选备注名，仅用于历史列表"},
+	{name: "HostName", required: true, placeholder: "IP 或域名"},
+	{name: "User", required: false, placeholder: "可选，默认用当前用户"},
+	{name: "Port", required: false, placeholder: "可选，默认 22"},
+	{name: "IdentityFile", required: false, placeholder: "可选；有密码时可留空"},
+	{name: "Password", required: false, placeholder: "可选；输入时隐藏，本地加密存储", echoPassword: true},
+}
+
+var (
+	titleStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("12"))
+	helpStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	errStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	okStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
+	headerStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Bold(true)
+	reqStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	sectionStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("117")).Bold(true)
+
+	shimmerBase = lipgloss.NewStyle().Foreground(lipgloss.Color("189")).Background(lipgloss.Color("63"))
+	shimmerMid  = lipgloss.NewStyle().Foreground(lipgloss.Color("225")).Background(lipgloss.Color("99"))
+	shimmerHot  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("147"))
+)
+
+func renderShimmer(text string, frame int) string {
+	runes := []rune(text)
+	n := len(runes)
+	if n == 0 {
+		return ""
+	}
+	period := n + 16
+	head := (frame * 2) % period
+
+	var b strings.Builder
+	for i, r := range runes {
+		dist := i - head
+		ch := string(r)
+		switch {
+		case dist >= 0 && dist <= 1:
+			b.WriteString(shimmerHot.Render(ch))
+		case dist >= -6 && dist < 0:
+			b.WriteString(shimmerMid.Render(ch))
+		default:
+			b.WriteString(shimmerBase.Render(ch))
+		}
+	}
+	return b.String()
+}
+
+func joinCols(hostW, nameW, userW, portW, srcW int, name, host, user, port, src string) string {
+	return strings.Join([]string{
+		fitWidth(name, hostW),
+		fitWidth(host, nameW),
+		fitWidth(user, userW),
+		fitWidth(port, portW),
+		fitWidth(src, srcW),
+	}, " ")
+}
+
+// fitWidth truncates/pads by terminal cell width (CJK-aware).
+func fitWidth(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if runewidth.StringWidth(s) > width {
+		return runewidth.Truncate(s, width, "…")
+	}
+	return runewidth.FillRight(s, width)
+}
+
+func truncate(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if runewidth.StringWidth(s) <= n {
+		return s
+	}
+	return runewidth.Truncate(s, n, "…")
+}
+
+func (m *Model) View() string {
+	var body string
+	switch m.mode {
+	case modeForm:
+		body = m.viewForm()
+	case modeConfirm:
+		body = m.viewConfirm()
+	default:
+		body = m.viewList()
+	}
+	return m.placeCenter(body)
+}
+
+func (m *Model) placeCenter(content string) string {
+	w, h := m.width, m.height
+	if w <= 0 {
+		w = 80
+	}
+	if h <= 0 {
+		h = 24
+	}
+	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Top, content)
+}
+
+func panelStyle(width, minHeight int) lipgloss.Style {
+	if width < 40 {
+		width = 40
+	}
+	s := lipgloss.NewStyle().
+		Border(lipgloss.NormalBorder()).
+		BorderTop(true).
+		BorderBottom(true).
+		BorderLeft(false).
+		BorderRight(false).
+		BorderForeground(lipgloss.Color("238")).
+		Padding(1, 3).
+		Width(width)
+	if minHeight > 0 {
+		s = s.Height(minHeight)
+	}
+	return s
+}
+
+func (m *Model) panelWidth() int {
+	if m.width <= 0 {
+		return 100
+	}
+	w := m.width - 4
+	if w < 48 {
+		w = m.width
+		if w < 40 {
+			w = 40
+		}
+	}
+	return w
+}
+
+func (m *Model) panelMinHeight() int {
+	if m.height <= 0 {
+		return 0
+	}
+	h := m.height - 3
+	if h < 10 {
+		h = m.height
+	}
+	return h
+}
+
+func (m *Model) viewList() string {
+	pw := m.panelWidth()
+	ph := m.panelMinHeight()
+	innerW := pw - 6
+	if innerW < 40 {
+		innerW = pw - 2
+	}
+
+	var b strings.Builder
+	title := lipgloss.JoinHorizontal(lipgloss.Top,
+		titleStyle.Render("sshm"),
+		helpStyle.Render("  "+truncate(m.configPath, innerW-8)),
+	)
+	b.WriteString(title)
+	b.WriteString("\n")
+	b.WriteString(helpStyle.Render(strings.Repeat("─", innerW)))
+	b.WriteString("\n")
+
+	if m.mode == modeSearch {
+		b.WriteString("搜索: " + m.filter + "█\n")
+	} else if m.filter != "" {
+		b.WriteString(helpStyle.Render("过滤: "+m.filter) + "\n")
+	}
+
+	hostW, nameW, userW, portW := 16, 20, 10, 5
+	switch {
+	case innerW >= 120:
+		hostW, nameW, userW, portW = 28, 36, 14, 6
+	case innerW >= 100:
+		hostW, nameW, userW, portW = 24, 32, 12, 6
+	case innerW >= 80:
+		hostW, nameW, userW, portW = 20, 26, 12, 5
+	}
+	const gaps = 4 // spaces between 5 columns
+	srcW := innerW - hostW - nameW - userW - portW - gaps
+	if srcW < 8 {
+		need := 8 - srcW
+		nameW -= need
+		if nameW < 12 {
+			nameW = 12
+		}
+		srcW = innerW - hostW - nameW - userW - portW - gaps
+		if srcW < 6 {
+			srcW = 6
+		}
+	}
+	rowWidth := hostW + nameW + userW + portW + srcW + gaps
+	if rowWidth > innerW {
+		rowWidth = innerW
+	}
+
+	header := joinCols(hostW, nameW, userW, portW, srcW, "Name", "HostName", "User", "Port", "Source")
+	b.WriteString(headerStyle.Render(fitWidth(header, rowWidth)))
+	b.WriteString("\n\n")
+
+	if len(m.rows) == 0 {
+		b.WriteString(helpStyle.Render("（无条目 · a 新增配置 · t 临时连接）") + "\n")
+	} else {
+		lastKind := rowKind(-1)
+		for i, row := range m.rows {
+			if row.kind != lastKind {
+				if row.kind == rowConfig {
+					b.WriteString(sectionStyle.Render("配置主机") + "\n")
+				} else {
+					if lastKind == rowConfig {
+						b.WriteString("\n")
+					}
+					b.WriteString(sectionStyle.Render("历史连接（临时）") + "\n")
+				}
+				lastKind = row.kind
+			}
+			line := joinCols(hostW, nameW, userW, portW, srcW,
+				row.name, row.host, row.user, row.port, row.source)
+			line = fitWidth(line, rowWidth)
+			if i == m.cursor {
+				b.WriteString(renderShimmer(line, m.shimmer))
+			} else {
+				b.WriteString(line)
+			}
+			b.WriteString("\n")
+		}
+	}
+
+	body := b.String()
+	used := lipgloss.Height(body)
+	footer := ""
+	if m.mode == modeSearch {
+		footer = helpStyle.Render("输入过滤 · ↑↓ 选择 · Enter 连接 · Esc 返回")
+	} else {
+		footer = helpStyle.Render("↑↓/jk · Enter 连接 · t 临时连接 · / 搜索 · a 新增配置 · e 编辑 · d 删除 · r 刷新 · q 退出")
+	}
+	if m.errMsg != "" {
+		footer += "\n" + errStyle.Render(m.errMsg)
+	} else if m.status != "" {
+		footer += "\n" + okStyle.Render(m.status)
+	}
+
+	contentH := ph - 2
+	if contentH < 1 {
+		contentH = used + 3
+	}
+	gap := contentH - used - lipgloss.Height(footer) - 1
+	if gap < 1 {
+		gap = 1
+	}
+	body = body + strings.Repeat("\n", gap) + footer
+	return panelStyle(pw, ph).Render(body)
+}
+
+func (m *Model) viewForm() string {
+	title := "新增配置 Host"
+	hint := "写入 ~/.ssh/config · * 必填 · 未标可选"
+	footer := "Tab 切换 · Enter 保存 · Esc 取消"
+	switch m.formKind {
+	case formEdit:
+		title = "编辑配置 Host"
+	case formTemp:
+		title = "临时连接"
+		hint = "不写入 ssh config · 密码界面隐藏并以 AES 加密存本地 · * 必填"
+		footer = "Tab 切换 · Enter 连接 · Esc 取消"
+	}
+
+	pw := m.panelWidth()
+	if pw > 90 {
+		pw = 90
+	}
+	if pw < 56 {
+		pw = m.panelWidth()
+	}
+
+	var b strings.Builder
+	b.WriteString(titleStyle.Render(title))
+	b.WriteString("\n")
+	b.WriteString(helpStyle.Render(strings.Repeat("─", pw-8)))
+	b.WriteString("\n")
+	b.WriteString(helpStyle.Render(hint))
+	b.WriteString("\n\n")
+
+	markStyle := lipgloss.NewStyle().Width(2)
+	nameStyle := lipgloss.NewStyle().Width(14)
+	fields := m.formFields
+	if len(fields) == 0 {
+		fields = configFormFields
+	}
+
+	for i, ti := range m.inputs {
+		f := fields[i]
+		mark := " "
+		if f.required {
+			mark = reqStyle.Render("*")
+		}
+		row := lipgloss.JoinHorizontal(
+			lipgloss.Top,
+			markStyle.Render(mark),
+			nameStyle.Render(f.name),
+			ti.View(),
+		)
+		b.WriteString(row)
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(helpStyle.Render(footer))
+	if m.formErr != "" {
+		b.WriteString("\n")
+		b.WriteString(errStyle.Render(m.formErr))
+	}
+	return panelStyle(pw, 0).Render(b.String())
+}
+
+func (m *Model) viewConfirm() string {
+	pw := m.panelWidth()
+	if pw > 72 {
+		pw = 72
+	}
+
+	var b strings.Builder
+	if m.confirmConfig {
+		h := m.doc.Hosts[m.confirmIx]
+		b.WriteString(titleStyle.Render("确认删除配置"))
+		b.WriteString("\n")
+		b.WriteString(helpStyle.Render(strings.Repeat("─", pw-8)))
+		b.WriteString("\n\n")
+		b.WriteString(fmt.Sprintf("Host   %s\n", h.DisplayName()))
+		b.WriteString(helpStyle.Render(fmt.Sprintf("文件   %s", truncate(h.SourceFile, pw-12))))
+		b.WriteString("\n\n")
+		b.WriteString("删除前会写入时间戳备份。\n")
+	} else {
+		e := m.hist.Entries[m.confirmIx]
+		b.WriteString(titleStyle.Render("确认删除历史"))
+		b.WriteString("\n")
+		b.WriteString(helpStyle.Render(strings.Repeat("─", pw-8)))
+		b.WriteString("\n\n")
+		b.WriteString(fmt.Sprintf("Name   %s\n", e.DisplayName()))
+		b.WriteString(fmt.Sprintf("Host   %s\n", e.HostName))
+		b.WriteString("\n")
+		b.WriteString("仅从历史记录移除，不影响 ssh config。\n")
+	}
+	b.WriteString(helpStyle.Render("确认？ [y] 删除  ·  [n]/Esc 取消"))
+	return panelStyle(pw, 0).Render(b.String())
+}
+

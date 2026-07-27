@@ -1,0 +1,5 @@
+/sshm
+*.exe
+*.test
+/dist/
+.DS_Store
