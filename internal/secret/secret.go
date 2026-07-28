@@ -14,13 +14,13 @@ import (
 
 const keyFileName = "master.key"
 
-// KeyPath returns ~/.config/sshm/master.key
+// KeyPath returns ~/.config/sshnav/master.key
 func KeyPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".config", "sshm", keyFileName), nil
+	return filepath.Join(home, ".config", "sshnav", keyFileName), nil
 }
 
 // LoadOrCreateKey loads a 32-byte AES key, creating it if missing.

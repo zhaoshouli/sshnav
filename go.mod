@@ -1,4 +1,4 @@
-module github.com/zhaoshouli/sshm
+module github.com/zhaoshouli/sshnav
 
 go 1.26.5
 

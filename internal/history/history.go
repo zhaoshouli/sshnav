@@ -51,13 +51,13 @@ type Store struct {
 	Entries []Entry
 }
 
-// DefaultPath returns ~/.config/sshm/history.json.
+// DefaultPath returns ~/.config/sshnav/history.json.
 func DefaultPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".config", "sshm", "history.json"), nil
+	return filepath.Join(home, ".config", "sshnav", "history.json"), nil
 }
 
 // Load reads history from path (empty if missing).

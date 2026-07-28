@@ -1,15 +1,15 @@
-# sshm
+# sshnav
 
-终端 SSH 主机管理器：从 `~/.ssh/config` 列出主机，支持连接与增删改。
+**SSH Navigator** — 好看、好用的终端 SSH 导航工具。
 
-灵感来自 [sshs](https://github.com/quantumsheep/sshs)，在只读浏览之外补上配置 CRUD。
+从 `~/.ssh/config` 列出并连接主机，支持配置增删改、临时连接与加密历史。灵感来自 [sshs](https://github.com/quantumsheep/sshs)。
 
 ## 功能
 
 - 列出具体 Host（忽略 `Host *` 等模式块）
 - 回车连接（`ssh <alias>`，结束后回到列表）
 - **临时连接**（`t`）：不写 `~/.ssh/config`，支持密码（输入隐藏）或密钥，并记入历史
-- **历史连接**：`~/.config/sshm/history.json`；密码以 AES-256-GCM 加密存储，密钥在 `~/.config/sshm/master.key`（0600）；列表仅显示「历史·密」，永不回显明文
+- **历史连接**：`~/.config/sshnav/history.json`；密码以 AES-256-GCM 加密存储，密钥在 `~/.config/sshnav/master.key`（0600）；列表仅显示「历史·密」，永不回显明文
 - 从历史回车即可直连（自动解密密码经 SSH_ASKPASS 注入，不进命令行参数）
 - `a` / `e` / `d` 对配置主机增删改；对历史条目 `e` 打开临时表单（密码留空=保持原密码），`d` 只删历史
 - `/` 搜索过滤
@@ -27,20 +27,20 @@ v1 可编辑字段：`Host`、`HostName`、`User`、`Port`、`IdentityFile`
 ## 安装
 
 ```bash
-go install github.com/zhaoshouli/sshm@latest
+go install github.com/zhaoshouli/sshnav@latest
 ```
 
 或本地构建：
 
 ```bash
-go build -o sshm .
+go build -o sshnav .
 ```
 
 ## 使用
 
 ```bash
-./sshm
-./sshm --config /path/to/ssh_config
+./sshnav
+./sshnav --config /path/to/ssh_config
 ```
 
 ### 快捷键

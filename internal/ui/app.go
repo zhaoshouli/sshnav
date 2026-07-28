@@ -10,10 +10,10 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
-	"github.com/zhaoshouli/sshm/internal/config"
-	"github.com/zhaoshouli/sshm/internal/history"
-	"github.com/zhaoshouli/sshm/internal/secret"
-	"github.com/zhaoshouli/sshm/internal/sshcmd"
+	"github.com/zhaoshouli/sshnav/internal/config"
+	"github.com/zhaoshouli/sshnav/internal/history"
+	"github.com/zhaoshouli/sshnav/internal/secret"
+	"github.com/zhaoshouli/sshnav/internal/sshcmd"
 )
 
 type mode int
@@ -767,7 +767,7 @@ func (m *Model) viewList() string {
 
 	var b strings.Builder
 	title := lipgloss.JoinHorizontal(lipgloss.Top,
-		titleStyle.Render("sshm"),
+		titleStyle.Render("sshnav"),
 		helpStyle.Render("  "+truncate(m.configPath, innerW-8)),
 	)
 	b.WriteString(title)

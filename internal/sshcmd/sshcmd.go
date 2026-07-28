@@ -59,7 +59,7 @@ func DirectWithPassword(hostName, user, port, identityFile, password string) *Se
 			env := append(os.Environ(),
 				"SSH_ASKPASS="+askPass,
 				"SSH_ASKPASS_REQUIRE=force",
-				"DISPLAY=sshm",
+				"DISPLAY=sshnav",
 			)
 			cmd.Env = env
 			dir := filepath.Dir(passFile)
@@ -73,7 +73,7 @@ func DirectWithPassword(hostName, user, port, identityFile, password string) *Se
 }
 
 func writeAskPass(password string) (passFile, askPass string, err error) {
-	dir, err := os.MkdirTemp("", "sshm-askpass-*")
+	dir, err := os.MkdirTemp("", "sshnav-askpass-*")
 	if err != nil {
 		return "", "", err
 	}
