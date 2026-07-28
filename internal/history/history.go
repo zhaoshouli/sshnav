@@ -18,8 +18,10 @@ type Entry struct {
 	Port         string    `json:"port,omitempty"`
 	IdentityFile string    `json:"identity_file,omitempty"`
 	// PasswordEnc is AES-GCM ciphertext (base64); never store plaintext.
-	PasswordEnc string    `json:"password_enc,omitempty"`
-	LastUsed    time.Time `json:"last_used"`
+	PasswordEnc string `json:"password_enc,omitempty"`
+	// SudoRoot remembers whether the user prefers sudo -i after login.
+	SudoRoot bool      `json:"sudo_root,omitempty"`
+	LastUsed time.Time `json:"last_used"`
 }
 
 // DisplayName prefers Label, else user@host.

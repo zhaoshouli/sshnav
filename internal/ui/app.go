@@ -23,6 +23,7 @@ const (
 	modeSearch
 	modeForm
 	modeConfirm
+	modeSudoAsk // ask before history connect: sudo -i?
 )
 
 type formKind int
@@ -74,9 +75,13 @@ type Model struct {
 	focus      int
 	formErr    string
 	formFields []formField
+	formSudo   bool // temp form: sudo -i after login
 
 	confirmConfig bool // true=delete ssh config host; false=delete history
 	confirmIx     int
+
+	sudoAskEntry   history.Entry
+	sudoAskChecked bool
 }
 
 func New(configPath string) (*Model, error) {
@@ -153,7 +158,7 @@ func (m *Model) rebuildRows() {
 				name:   h.DisplayName(),
 				host:   h.HostName,
 				user:   h.User,
-				port:   h.Port,
+				port:   displayPort(h.Port),
 				source: h.RelSource(m.home),
 			})
 		}
@@ -166,7 +171,7 @@ func (m *Model) rebuildRows() {
 				name:   e.DisplayName(),
 				host:   e.HostName,
 				user:   e.User,
-				port:   e.Port,
+				port:   displayPort(e.Port),
 				source: historySource(e),
 			})
 		}
@@ -194,10 +199,25 @@ func historyMatches(e history.Entry, q string) bool {
 }
 
 func historySource(e history.Entry) string {
+	parts := []string{"历史"}
 	if e.PasswordEnc != "" {
-		return "历史/密"
+		parts = append(parts, "密")
 	}
-	return "历史"
+	if e.SudoRoot {
+		parts = append(parts, "sudo")
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return strings.Join(parts, "/")
+}
+
+// displayPort shows OpenSSH default 22 when Port is unset.
+func displayPort(port string) string {
+	if strings.TrimSpace(port) == "" {
+		return "22"
+	}
+	return strings.TrimSpace(port)
 }
 
 type sshDoneMsg struct{ err error }
@@ -237,6 +257,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateForm(msg)
 		case modeConfirm:
 			return m.updateConfirm(msg)
+		case modeSudoAsk:
+			return m.updateSudoAsk(msg)
 		}
 	}
 	return m, nil
@@ -308,7 +330,12 @@ func (m *Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(m.rows) == 0 {
 			return m, nil
 		}
-		return m, m.connectRow(m.rows[m.cursor])
+		row := m.rows[m.cursor]
+		if row.kind == rowHistory {
+			m.openSudoAsk(m.hist.Entries[row.histIx])
+			return m, nil
+		}
+		return m, m.connectRow(row)
 	case "r":
 		if err := m.reload(); err != nil {
 			m.errMsg = err.Error()
@@ -329,7 +356,12 @@ func (m *Model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "enter":
 		if len(m.rows) > 0 {
-			return m, m.connectRow(m.rows[m.cursor])
+			row := m.rows[m.cursor]
+			if row.kind == rowHistory {
+				m.openSudoAsk(m.hist.Entries[row.histIx])
+				return m, nil
+			}
+			return m, m.connectRow(row)
 		}
 	case "up", "ctrl+k":
 		m.moveCursor(-1)
@@ -368,6 +400,7 @@ func (m *Model) openForm(kind formKind, ix int) {
 	m.formEditIx = ix
 	m.formErr = ""
 	m.errMsg = ""
+	m.formSudo = false
 
 	switch kind {
 	case formTemp:
@@ -409,10 +442,10 @@ func (m *Model) openForm(kind formKind, ix int) {
 			m.inputs[2].SetValue(e.User)
 			m.inputs[3].SetValue(e.Port)
 			m.inputs[4].SetValue(e.IdentityFile)
-			// Never prefill plaintext password; hint if one is stored.
 			if e.PasswordEnc != "" {
 				m.inputs[5].Placeholder = "已加密保存（留空则保持原密码）"
 			}
+			m.formSudo = e.SudoRoot
 		}
 	}
 
@@ -424,7 +457,26 @@ func (m *Model) openForm(kind formKind, ix int) {
 	m.mode = modeForm
 }
 
+func (m *Model) formItemCount() int {
+	n := len(m.inputs)
+	if m.formKind == formTemp {
+		n++ // virtual sudo checkbox
+	}
+	return n
+}
+
+func (m *Model) focusFormItem(idx int) {
+	for i := range m.inputs {
+		m.inputs[i].Blur()
+	}
+	m.focus = idx
+	if idx < len(m.inputs) {
+		m.inputs[idx].Focus()
+	}
+}
+
 func (m *Model) updateForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	n := m.formItemCount()
 	switch msg.String() {
 	case "esc":
 		m.mode = modeList
@@ -432,21 +484,25 @@ func (m *Model) updateForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+c":
 		return m, tea.Quit
 	case "tab", "down":
-		m.inputs[m.focus].Blur()
-		m.focus = (m.focus + 1) % len(m.inputs)
-		m.inputs[m.focus].Focus()
+		m.focusFormItem((m.focus + 1) % n)
 		return m, nil
 	case "shift+tab", "up":
-		m.inputs[m.focus].Blur()
-		m.focus = (m.focus - 1 + len(m.inputs)) % len(m.inputs)
-		m.inputs[m.focus].Focus()
+		m.focusFormItem((m.focus - 1 + n) % n)
 		return m, nil
+	case " ":
+		if m.formKind == formTemp && m.focus == len(m.inputs) {
+			m.formSudo = !m.formSudo
+			return m, nil
+		}
 	case "enter":
 		return m.submitForm()
 	}
-	var cmd tea.Cmd
-	m.inputs[m.focus], cmd = m.inputs[m.focus].Update(msg)
-	return m, cmd
+	if m.focus < len(m.inputs) {
+		var cmd tea.Cmd
+		m.inputs[m.focus], cmd = m.inputs[m.focus].Update(msg)
+		return m, cmd
+	}
+	return m, nil
 }
 
 func (m *Model) submitForm() (tea.Model, tea.Cmd) {
@@ -457,12 +513,13 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 			User:         strings.TrimSpace(m.inputs[2].Value()),
 			Port:         strings.TrimSpace(m.inputs[3].Value()),
 			IdentityFile: strings.TrimSpace(m.inputs[4].Value()),
+			SudoRoot:     m.formSudo,
 		}
 		if msg := e.Validate(); msg != "" {
 			m.formErr = msg
 			return m, nil
 		}
-		plainPass := m.inputs[5].Value() // may contain spaces; don't TrimSpace all passwords
+		plainPass := m.inputs[5].Value()
 		if plainPass != "" {
 			key, err := secret.LoadOrCreateKey()
 			if err != nil {
@@ -476,11 +533,21 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 			}
 			e.PasswordEnc = enc
 		}
+		if m.formSudo {
+			// Need a password now or already stored.
+			hasStored := false
+			if m.formEditIx >= 0 && m.formEditIx < len(m.hist.Entries) {
+				hasStored = m.hist.Entries[m.formEditIx].PasswordEnc != ""
+			}
+			if plainPass == "" && !hasStored && e.PasswordEnc == "" {
+				m.formErr = "sudo -i 需要密码，请填写 Password"
+				return m, nil
+			}
+		}
 		if err := m.hist.Touch(e); err != nil {
 			m.formErr = err.Error()
 			return m, nil
 		}
-		// Reload entry (may have kept old password_enc).
 		_ = m.reload()
 		var saved history.Entry
 		for _, item := range m.hist.Entries {
@@ -489,6 +556,7 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 				break
 			}
 		}
+		saved.SudoRoot = m.formSudo
 		m.mode = modeList
 		m.errMsg = ""
 		return m, tea.Batch(
@@ -527,6 +595,53 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 	return m, m.setStatus(msg)
 }
 
+func (m *Model) openSudoAsk(e history.Entry) {
+	m.sudoAskEntry = e
+	m.sudoAskChecked = e.SudoRoot
+	m.errMsg = ""
+	m.mode = modeSudoAsk
+}
+
+func (m *Model) updateSudoAsk(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modeList
+		return m, nil
+	case "ctrl+c":
+		return m, tea.Quit
+	case " ", "tab":
+		m.sudoAskChecked = !m.sudoAskChecked
+		return m, nil
+	case "y", "Y":
+		m.sudoAskChecked = true
+		return m, nil
+	case "n", "N":
+		m.sudoAskChecked = false
+		return m, nil
+	case "enter":
+		e := m.sudoAskEntry
+		e.SudoRoot = m.sudoAskChecked
+		if e.SudoRoot && e.PasswordEnc == "" {
+			m.errMsg = "已勾选 sudo -i，但该历史没有保存密码，请先编辑并填写密码"
+			m.mode = modeList
+			return m, nil
+		}
+		_ = m.hist.Touch(e)
+		_ = m.reload()
+		// reload may reorder; find by key
+		for _, item := range m.hist.Entries {
+			if item.Key() == e.Key() {
+				e = item
+				e.SudoRoot = m.sudoAskChecked
+				break
+			}
+		}
+		m.mode = modeList
+		return m, m.connectHistory(e)
+	}
+	return m, nil
+}
+
 func (m *Model) updateConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y":
@@ -562,16 +677,11 @@ func (m *Model) updateConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) connectRow(row listRow) tea.Cmd {
-	if row.kind == rowConfig {
-		h := m.doc.Hosts[row.cfgIx]
-		c := sshcmd.ConfigAlias(h.ConnectAlias())
-		return tea.ExecProcess(c, func(err error) tea.Msg {
-			return sshDoneMsg{err: err}
-		})
-	}
-	e := m.hist.Entries[row.histIx]
-	_ = m.hist.Touch(e) // bump to top / refresh last_used
-	return m.connectHistory(e)
+	h := m.doc.Hosts[row.cfgIx]
+	c := sshcmd.ConfigAlias(h.ConnectAlias())
+	return tea.ExecProcess(c, func(err error) tea.Msg {
+		return sshDoneMsg{err: err}
+	})
 }
 
 func (m *Model) connectHistory(e history.Entry) tea.Cmd {
@@ -586,7 +696,19 @@ func (m *Model) connectHistory(e history.Entry) tea.Cmd {
 			return func() tea.Msg { return sshDoneMsg{err: fmt.Errorf("密码解密失败: %w", err)} }
 		}
 	}
-	sess := sshcmd.DirectWithPassword(e.HostName, e.User, e.Port, e.IdentityFile, plain)
+	if e.SudoRoot && strings.TrimSpace(plain) == "" {
+		return func() tea.Msg {
+			return sshDoneMsg{err: fmt.Errorf("sudo -i 需要密码")}
+		}
+	}
+	sess := sshcmd.Connect(sshcmd.Options{
+		HostName:     e.HostName,
+		User:         e.User,
+		Port:         e.Port,
+		IdentityFile: e.IdentityFile,
+		Password:     plain,
+		SudoRoot:     e.SudoRoot,
+	})
 	return tea.ExecProcess(sess.Cmd, func(err error) tea.Msg {
 		if sess.Cleanup != nil {
 			sess.Cleanup()
@@ -627,6 +749,12 @@ var (
 	headerStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Bold(true)
 	reqStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
 	sectionStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("117")).Bold(true)
+	selStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("230")).Background(lipgloss.Color("63"))
+	dotOnStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("117")).Bold(true)
+	dotOffStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	dotLabelOn   = lipgloss.NewStyle().Foreground(lipgloss.Color("189"))
+	dotLabelOff  = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
+	dotFocusWrap = lipgloss.NewStyle().Foreground(lipgloss.Color("230")).Background(lipgloss.Color("60")).Padding(0, 1)
 
 	shimmerBase = lipgloss.NewStyle().Foreground(lipgloss.Color("189")).Background(lipgloss.Color("63"))
 	shimmerMid  = lipgloss.NewStyle().Foreground(lipgloss.Color("225")).Background(lipgloss.Color("99"))
@@ -696,6 +824,8 @@ func (m *Model) View() string {
 		body = m.viewForm()
 	case modeConfirm:
 		body = m.viewConfirm()
+	case modeSudoAsk:
+		body = m.viewSudoAsk()
 	default:
 		body = m.viewList()
 	}
@@ -875,8 +1005,8 @@ func (m *Model) viewForm() string {
 		title = "编辑配置 Host"
 	case formTemp:
 		title = "临时连接"
-		hint = "不写入 ssh config · 密码界面隐藏并以 AES 加密存本地 · * 必填"
-		footer = "Tab 切换 · Enter 连接 · Esc 取消"
+		hint = "不写入 ssh config · 密码加密存储 · 勾选 sudo 需填写密码"
+		footer = "Tab 切换 · Space 切换圆点 · Enter 连接 · Esc 取消"
 	}
 
 	pw := m.panelWidth()
@@ -917,12 +1047,80 @@ func (m *Model) viewForm() string {
 		b.WriteString(row)
 		b.WriteString("\n")
 	}
+	if m.formKind == formTemp {
+		b.WriteString("\n")
+		b.WriteString(helpStyle.Render("  提权选项"))
+		b.WriteString("\n")
+		line := renderDotOption(m.formSudo, "登录后自动 sudo -i 到 root", m.focus == len(m.inputs))
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
 	b.WriteString("\n")
 	b.WriteString(helpStyle.Render(footer))
 	if m.formErr != "" {
 		b.WriteString("\n")
 		b.WriteString(errStyle.Render(m.formErr))
 	}
+	return panelStyle(pw, 0).Render(b.String())
+}
+
+func renderDotOption(on bool, label string, focused bool) string {
+	dot := "○"
+	if on {
+		dot = "●"
+	}
+	// Style plain text once — nested ANSI (style then wrap) can hide glyphs in some terminals.
+	plain := fmt.Sprintf("%s  %s", dot, label)
+	if focused {
+		if on {
+			return "  " + lipgloss.NewStyle().
+				Foreground(lipgloss.Color("230")).
+				Background(lipgloss.Color("63")).
+				Bold(true).
+				Padding(0, 1).
+				Render(plain)
+		}
+		return "  " + lipgloss.NewStyle().
+			Foreground(lipgloss.Color("252")).
+			Background(lipgloss.Color("236")).
+			Padding(0, 1).
+			Render(plain)
+	}
+	if on {
+		return "  " + dotOnStyle.Render(dot) + "  " + dotLabelOn.Render(label)
+	}
+	return "  " + dotOffStyle.Render(dot) + "  " + dotLabelOff.Render(label)
+}
+
+func (m *Model) viewSudoAsk() string {
+	pw := m.panelWidth()
+	if pw > 64 {
+		pw = 64
+	}
+	e := m.sudoAskEntry
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("连接前确认"))
+	b.WriteString("\n")
+	b.WriteString(helpStyle.Render(strings.Repeat("─", pw-8)))
+	b.WriteString("\n\n")
+	b.WriteString(fmt.Sprintf("目标   %s\n", e.DisplayName()))
+	b.WriteString(fmt.Sprintf("主机   %s\n", e.HostName))
+	if e.User != "" {
+		b.WriteString(fmt.Sprintf("用户   %s\n", e.User))
+	}
+	b.WriteString("\n")
+	b.WriteString(helpStyle.Render("  提权选项"))
+	b.WriteString("\n")
+	b.WriteString(renderDotOption(m.sudoAskChecked, "登录后自动 sudo -i 到 root", true))
+	b.WriteString("\n\n")
+	if m.sudoAskChecked && e.PasswordEnc == "" {
+		b.WriteString(errStyle.Render("需要已保存的密码才能自动 sudo") + "\n\n")
+	} else if m.sudoAskChecked {
+		b.WriteString(helpStyle.Render("将使用已保存密码自动完成提权") + "\n\n")
+	} else {
+		b.WriteString(helpStyle.Render("保持普通用户会话") + "\n\n")
+	}
+	b.WriteString(helpStyle.Render("Space 切换 · Enter 连接 · Esc 取消"))
 	return panelStyle(pw, 0).Render(b.String())
 }
 
