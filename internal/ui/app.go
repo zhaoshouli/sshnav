@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/lucasb-eyer/go-colorful"
 	"github.com/mattn/go-runewidth"
 	"github.com/zhaoshouli/sshnav/internal/config"
 	"github.com/zhaoshouli/sshnav/internal/history"
@@ -74,6 +76,7 @@ type Model struct {
 	inputs     []textinput.Model
 	focus      int
 	formErr    string
+	formErrID  int // increments so stale clear timers don't wipe newer form errors
 	formFields []formField
 	formSudo   bool // temp form: sudo -i after login
 
@@ -114,9 +117,11 @@ func (m *Model) Init() tea.Cmd {
 
 type shimmerMsg struct{}
 type clearStatusMsg struct{ id int }
+type clearFormErrMsg struct{ id int }
 
 func shimmerTick() tea.Cmd {
-	return tea.Tick(28*time.Millisecond, func(time.Time) tea.Msg {
+	// ~55fps — smooth enough for Claude-like light sweep
+	return tea.Tick(18*time.Millisecond, func(time.Time) tea.Msg {
 		return shimmerMsg{}
 	})
 }
@@ -129,6 +134,16 @@ func (m *Model) setStatus(s string) tea.Cmd {
 	id := m.statusID
 	return tea.Tick(5*time.Second, func(time.Time) tea.Msg {
 		return clearStatusMsg{id: id}
+	})
+}
+
+// setFormErr shows a form validation error that auto-clears after 5 seconds.
+func (m *Model) setFormErr(s string) tea.Cmd {
+	m.formErr = s
+	m.formErrID++
+	id := m.formErrID
+	return tea.Tick(5*time.Second, func(time.Time) tea.Msg {
+		return clearFormErrMsg{id: id}
 	})
 }
 
@@ -237,6 +252,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case clearStatusMsg:
 		if msg.id == m.statusID {
 			m.status = ""
+		}
+		return m, nil
+	case clearFormErrMsg:
+		if msg.id == m.formErrID {
+			m.formErr = ""
 		}
 		return m, nil
 	case sshDoneMsg:
@@ -516,20 +536,17 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 			SudoRoot:     m.formSudo,
 		}
 		if msg := e.Validate(); msg != "" {
-			m.formErr = msg
-			return m, nil
+			return m, m.setFormErr(msg)
 		}
 		plainPass := m.inputs[5].Value()
 		if plainPass != "" {
 			key, err := secret.LoadOrCreateKey()
 			if err != nil {
-				m.formErr = "密钥初始化失败: " + err.Error()
-				return m, nil
+				return m, m.setFormErr("密钥初始化失败: " + err.Error())
 			}
 			enc, err := secret.Encrypt(key, plainPass)
 			if err != nil {
-				m.formErr = "密码加密失败: " + err.Error()
-				return m, nil
+				return m, m.setFormErr("密码加密失败: " + err.Error())
 			}
 			e.PasswordEnc = enc
 		}
@@ -540,13 +557,11 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 				hasStored = m.hist.Entries[m.formEditIx].PasswordEnc != ""
 			}
 			if plainPass == "" && !hasStored && e.PasswordEnc == "" {
-				m.formErr = "sudo -i 需要密码，请填写 Password"
-				return m, nil
+				return m, m.setFormErr("sudo -i 需要密码，请填写 Password")
 			}
 		}
 		if err := m.hist.Touch(e); err != nil {
-			m.formErr = err.Error()
-			return m, nil
+			return m, m.setFormErr(err.Error())
 		}
 		_ = m.reload()
 		var saved history.Entry
@@ -565,12 +580,28 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 		)
 	}
 
+	rawHost := strings.TrimSpace(m.inputs[0].Value())
+	if rawHost == "" {
+		return m, m.setFormErr("Host 别名不能为空")
+	}
+	for _, r := range rawHost {
+		if r > 127 {
+			return m, m.setFormErr("Host 别名不能包含中文或非 ASCII 字符")
+		}
+	}
 	h := config.Host{
-		Aliases:      config.ParseAliases(m.inputs[0].Value()),
+		Aliases:      config.ParseAliases(rawHost),
 		HostName:     strings.TrimSpace(m.inputs[1].Value()),
 		User:         strings.TrimSpace(m.inputs[2].Value()),
 		Port:         strings.TrimSpace(m.inputs[3].Value()),
 		IdentityFile: strings.TrimSpace(m.inputs[4].Value()),
+	}
+	selfIx := -1
+	if m.formKind == formEdit {
+		selfIx = m.formEditIx
+	}
+	if msg := h.Validate(m.doc.Hosts, selfIx); msg != "" {
+		return m, m.setFormErr(msg)
 	}
 	var err error
 	if m.formKind == formAdd {
@@ -579,8 +610,7 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 		err = m.doc.UpdateHost(m.formEditIx, h)
 	}
 	if err != nil {
-		m.formErr = err.Error()
-		return m, nil
+		return m, m.setFormErr(err.Error())
 	}
 	if err := m.reload(); err != nil {
 		m.errMsg = err.Error()
@@ -756,34 +786,96 @@ var (
 	dotLabelOff  = lipgloss.NewStyle().Foreground(lipgloss.Color("246"))
 	dotFocusWrap = lipgloss.NewStyle().Foreground(lipgloss.Color("230")).Background(lipgloss.Color("60")).Padding(0, 1)
 
-	shimmerBase = lipgloss.NewStyle().Foreground(lipgloss.Color("189")).Background(lipgloss.Color("63"))
-	shimmerMid  = lipgloss.NewStyle().Foreground(lipgloss.Color("225")).Background(lipgloss.Color("99"))
-	shimmerHot  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("147"))
+	// Claude Code–style selection shimmer (soft lavender + traveling highlight).
+	shimmerFgDim = mustColor("#B8A9F5")
+	shimmerFgHot = mustColor("#FFFFFF")
+	shimmerBgDim = mustColor("#3B2A7A")
+	shimmerBgHot = mustColor("#6D4AD8")
 )
 
+func mustColor(hex string) colorful.Color {
+	c, err := colorful.Hex(hex)
+	if err != nil {
+		return colorful.Color{R: 1, G: 1, B: 1}
+	}
+	return c
+}
+
+// renderShimmer draws a soft gaussian light sweep across the selected row,
+// similar to Claude Code's /model picker highlight.
 func renderShimmer(text string, frame int) string {
 	runes := []rune(text)
-	n := len(runes)
-	if n == 0 {
+	if len(runes) == 0 {
 		return ""
 	}
-	period := n + 16
-	head := (frame * 2) % period
+
+	type cell struct {
+		r   rune
+		mid float64 // visual column center
+	}
+	cells := make([]cell, 0, len(runes))
+	col := 0.0
+	for _, r := range runes {
+		w := float64(runewidth.RuneWidth(r))
+		if w < 1 {
+			w = 1
+		}
+		cells = append(cells, cell{r: r, mid: col + w/2})
+		col += w
+	}
+	totalW := col
+	if totalW < 1 {
+		totalW = 1
+	}
+
+	// Light enters from the left, exits right, then loops — soft & continuous.
+	const (
+		pad      = 16.0 // off-screen travel so the highlight fully clears
+		speed    = 1.15 // columns per frame
+		sigma    = 3.4  // gaussian width (larger = softer Claude-like glow)
+		trailSig = 7.0  // faint secondary trail
+	)
+	period := totalW + pad*2
+	head := math.Mod(float64(frame)*speed, period) - pad
+	trail := head - 5.5
+
+	twoSig := 2 * sigma * sigma
+	twoTrail := 2 * trailSig * trailSig
 
 	var b strings.Builder
-	for i, r := range runes {
-		dist := i - head
-		ch := string(r)
-		switch {
-		case dist >= 0 && dist <= 1:
-			b.WriteString(shimmerHot.Render(ch))
-		case dist >= -6 && dist < 0:
-			b.WriteString(shimmerMid.Render(ch))
-		default:
-			b.WriteString(shimmerBase.Render(ch))
+	b.Grow(len(text) * 28)
+	for _, c := range cells {
+		d := c.mid - head
+		peak := math.Exp(-(d * d) / twoSig)
+		td := c.mid - trail
+		glow := math.Exp(-(td * td) / twoTrail) * 0.28
+		intensity := peak + glow
+		if intensity > 1 {
+			intensity = 1
 		}
+
+		fg := shimmerFgDim.BlendRgb(shimmerFgHot, easeOutQuad(intensity))
+		bg := shimmerBgDim.BlendRgb(shimmerBgHot, intensity*0.72)
+
+		st := lipgloss.NewStyle().
+			Foreground(lipgloss.Color(fg.Hex())).
+			Background(lipgloss.Color(bg.Hex()))
+		if intensity > 0.42 {
+			st = st.Bold(true)
+		}
+		b.WriteString(st.Render(string(c.r)))
 	}
 	return b.String()
+}
+
+func easeOutQuad(t float64) float64 {
+	if t <= 0 {
+		return 0
+	}
+	if t >= 1 {
+		return 1
+	}
+	return 1 - (1-t)*(1-t)
 }
 
 func joinCols(hostW, nameW, userW, portW, srcW int, name, host, user, port, src string) string {
@@ -1056,11 +1148,11 @@ func (m *Model) viewForm() string {
 		b.WriteString("\n")
 	}
 	b.WriteString("\n")
-	b.WriteString(helpStyle.Render(footer))
 	if m.formErr != "" {
-		b.WriteString("\n")
-		b.WriteString(errStyle.Render(m.formErr))
+		b.WriteString(errStyle.Render("✗ " + m.formErr))
+		b.WriteString("\n\n")
 	}
+	b.WriteString(helpStyle.Render(footer))
 	return panelStyle(pw, 0).Render(b.String())
 }
 

@@ -46,6 +46,18 @@ func IsPattern(aliases []string) bool {
 	return false
 }
 
+// aliasHasNonASCII reports whether s contains any non-ASCII rune.
+// OpenSSH rejects such Host aliases (e.g. Chinese) with
+// "hostname contains invalid characters".
+func aliasHasNonASCII(s string) bool {
+	for _, r := range s {
+		if r > 127 {
+			return true
+		}
+	}
+	return false
+}
+
 // Validate returns a human-readable error, or empty string if ok.
 func (h Host) Validate(others []Host, selfIndex int) string {
 	if len(h.Aliases) == 0 || strings.TrimSpace(h.Aliases[0]) == "" {
@@ -59,9 +71,15 @@ func (h Host) Validate(others []Host, selfIndex int) string {
 		if strings.ContainsAny(a, "*?") {
 			return "不支持带 * 或 ? 的模式 Host"
 		}
+		if aliasHasNonASCII(a) {
+			return "Host 别名不能包含中文或非 ASCII 字符"
+		}
 	}
 	if strings.TrimSpace(h.HostName) == "" {
 		return "HostName 不能为空"
+	}
+	if aliasHasNonASCII(h.HostName) {
+		return "HostName 不能包含中文或非 ASCII 字符"
 	}
 	if p := strings.TrimSpace(h.Port); p != "" {
 		n := 0
