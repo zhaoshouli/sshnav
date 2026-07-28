@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/zhaoshouli/sshnav/internal/datadir"
 )
 
 const maxEntries = 50
@@ -53,13 +55,9 @@ type Store struct {
 	Entries []Entry
 }
 
-// DefaultPath returns ~/.config/sshnav/history.json.
+// DefaultPath returns ~/.sshnav/history.json.
 func DefaultPath() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".config", "sshnav", "history.json"), nil
+	return datadir.Path("history.json")
 }
 
 // Load reads history from path (empty if missing).

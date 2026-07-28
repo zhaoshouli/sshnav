@@ -10,17 +10,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/zhaoshouli/sshnav/internal/datadir"
 )
 
 const keyFileName = "master.key"
 
-// KeyPath returns ~/.config/sshnav/master.key
+// KeyPath returns ~/.sshnav/master.key
 func KeyPath() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".config", "sshnav", keyFileName), nil
+	return datadir.Path(keyFileName)
 }
 
 // LoadOrCreateKey loads a 32-byte AES key, creating it if missing.
