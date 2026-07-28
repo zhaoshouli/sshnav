@@ -1,0 +1,5 @@
+/sshnav
+*.exe
+*.test
+/dist/
+.DS_Store
