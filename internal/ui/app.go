@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -26,6 +27,7 @@ const (
 	modeForm
 	modeConfirm
 	modeSudoAsk // ask before history connect: sudo -i?
+	modeHelp    // full keybinding overlay (h)
 )
 
 type formKind int
@@ -118,6 +120,7 @@ func (m *Model) Init() tea.Cmd {
 type shimmerMsg struct{}
 type clearStatusMsg struct{ id int }
 type clearFormErrMsg struct{ id int }
+type clearConnectErrMsg struct{ id int }
 
 func shimmerTick() tea.Cmd {
 	// ~55fps — smooth enough for Claude-like light sweep
@@ -145,6 +148,39 @@ func (m *Model) setFormErr(s string) tea.Cmd {
 	return tea.Tick(5*time.Second, func(time.Time) tea.Msg {
 		return clearFormErrMsg{id: id}
 	})
+}
+
+// setConnectErr shows a connection failure tip that auto-clears after 8 seconds.
+func (m *Model) setConnectErr(err error) tea.Cmd {
+	m.errMsg = formatConnectErr(err)
+	m.status = ""
+	m.statusID++
+	id := m.statusID
+	return tea.Tick(8*time.Second, func(time.Time) tea.Msg {
+		return clearConnectErrMsg{id: id}
+	})
+}
+
+func formatConnectErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	low := strings.ToLower(s)
+	switch {
+	case strings.Contains(low, "timed out") || strings.Contains(low, "timeout"):
+		return "连接超时（主机无响应或网络不通），已返回列表"
+	case strings.Contains(low, "connection refused"):
+		return "连接被拒绝（端口未开放或 SSH 未启动），已返回列表"
+	case strings.Contains(low, "no route") || strings.Contains(low, "network is unreachable"):
+		return "网络不可达，已返回列表"
+	case strings.Contains(low, "permission denied") || strings.Contains(low, "auth"):
+		return "认证失败（密码/密钥不对），已返回列表"
+	case strings.Contains(low, "exit status 255") || strings.Contains(low, "exit status"):
+		return "连接失败（超时、拒绝或认证失败），已返回列表"
+	default:
+		return "连接失败: " + s
+	}
 }
 
 func (m *Model) reload() error {
@@ -259,13 +295,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.formErr = ""
 		}
 		return m, nil
-	case sshDoneMsg:
-		if msg.err != nil {
-			m.errMsg = msg.err.Error()
-			_ = m.reload()
-			return m, nil
+	case clearConnectErrMsg:
+		if msg.id == m.statusID {
+			m.errMsg = ""
 		}
+		return m, nil
+	case sshDoneMsg:
+		m.mode = modeList
+		m.errMsg = ""
 		_ = m.reload()
+		if msg.err != nil {
+			return m, m.setConnectErr(msg.err)
+		}
 		return m, m.setStatus("会话已结束")
 	case tea.KeyMsg:
 		switch m.mode {
@@ -279,6 +320,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateConfirm(msg)
 		case modeSudoAsk:
 			return m.updateSudoAsk(msg)
+		case modeHelp:
+			return m.updateHelp(msg)
 		}
 	}
 	return m, nil
@@ -363,6 +406,25 @@ func (m *Model) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.errMsg = ""
 			return m, m.setStatus("已重新加载")
 		}
+	case "c":
+		return m, m.copySSHCommand()
+	case "p":
+		return m, m.copyPassword()
+	case "h":
+		m.mode = modeHelp
+		m.errMsg = ""
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m *Model) updateHelp(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "h", "esc", "q", "enter":
+		m.mode = modeList
+		return m, nil
+	case "ctrl+c":
+		return m, tea.Quit
 	}
 	return m, nil
 }
@@ -560,7 +622,14 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 				return m, m.setFormErr("sudo -i 需要密码，请填写 Password")
 			}
 		}
-		if err := m.hist.Touch(e); err != nil {
+		editing := m.formEditIx >= 0 && m.formEditIx < len(m.hist.Entries)
+		var err error
+		if editing {
+			err = m.hist.ReplaceAt(m.formEditIx, e)
+		} else {
+			err = m.hist.Touch(e)
+		}
+		if err != nil {
 			return m, m.setFormErr(err.Error())
 		}
 		_ = m.reload()
@@ -574,8 +643,12 @@ func (m *Model) submitForm() (tea.Model, tea.Cmd) {
 		saved.SudoRoot = m.formSudo
 		m.mode = modeList
 		m.errMsg = ""
+		status := "已更新 " + saved.DisplayName()
+		if !editing {
+			status = "临时连接 " + saved.DisplayName()
+		}
 		return m, tea.Batch(
-			m.setStatus("临时连接 "+saved.DisplayName()),
+			m.setStatus(status),
 			m.connectHistory(saved),
 		)
 	}
@@ -704,6 +777,63 @@ func (m *Model) updateConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeList
 	}
 	return m, nil
+}
+
+func (m *Model) copySSHCommand() tea.Cmd {
+	if len(m.rows) == 0 {
+		return m.setStatus("没有可复制的条目")
+	}
+	row := m.rows[m.cursor]
+	var cmd string
+	if row.kind == rowConfig {
+		h := m.doc.Hosts[row.cfgIx]
+		cmd = sshcmd.AliasShell(h.ConnectAlias())
+	} else {
+		e := m.hist.Entries[row.histIx]
+		cmd = sshcmd.ShellCommand(sshcmd.Options{
+			HostName:     e.HostName,
+			User:         e.User,
+			Port:         e.Port,
+			IdentityFile: e.IdentityFile,
+		})
+	}
+	if err := clipboard.WriteAll(cmd); err != nil {
+		m.errMsg = "复制命令失败: " + err.Error()
+		return nil
+	}
+	return m.setStatus("已复制命令: " + truncate(cmd, 48))
+}
+
+func (m *Model) copyPassword() tea.Cmd {
+	if len(m.rows) == 0 {
+		return m.setStatus("没有可复制的条目")
+	}
+	row := m.rows[m.cursor]
+	if row.kind == rowConfig {
+		return m.setStatus("配置主机未保存密码，可用 c 复制 ssh 命令")
+	}
+	e := m.hist.Entries[row.histIx]
+	if strings.TrimSpace(e.PasswordEnc) == "" {
+		return m.setStatus("该条目没有保存密码")
+	}
+	key, err := secret.LoadOrCreateKey()
+	if err != nil {
+		m.errMsg = "读取密钥失败: " + err.Error()
+		return nil
+	}
+	plain, err := secret.Decrypt(key, e.PasswordEnc)
+	if err != nil {
+		m.errMsg = "密码解密失败: " + err.Error()
+		return nil
+	}
+	if plain == "" {
+		return m.setStatus("该条目没有保存密码")
+	}
+	if err := clipboard.WriteAll(plain); err != nil {
+		m.errMsg = "复制密码失败: " + err.Error()
+		return nil
+	}
+	return m.setStatus("已复制密码（请尽快粘贴，注意剪贴板安全）")
 }
 
 func (m *Model) connectRow(row listRow) tea.Cmd {
@@ -918,6 +1048,8 @@ func (m *Model) View() string {
 		body = m.viewConfirm()
 	case modeSudoAsk:
 		body = m.viewSudoAsk()
+	case modeHelp:
+		body = m.viewHelp()
 	default:
 		body = m.viewList()
 	}
@@ -1064,12 +1196,7 @@ func (m *Model) viewList() string {
 
 	body := b.String()
 	used := lipgloss.Height(body)
-	footer := ""
-	if m.mode == modeSearch {
-		footer = helpStyle.Render("输入过滤 · ↑↓ 选择 · Enter 连接 · Esc 返回")
-	} else {
-		footer = helpStyle.Render("↑↓/jk · Enter 连接 · t 临时连接 · / 搜索 · a 新增配置 · e 编辑 · d 删除 · r 刷新 · q 退出")
-	}
+	footer := helpStyle.Render(m.listFooterHints())
 	if m.errMsg != "" {
 		footer += "\n" + errStyle.Render(m.errMsg)
 	} else if m.status != "" {
@@ -1085,6 +1212,103 @@ func (m *Model) viewList() string {
 		gap = 1
 	}
 	body = body + strings.Repeat("\n", gap) + footer
+	return panelStyle(pw, ph).Render(body)
+}
+
+// listFooterHints returns a short, contextual footer (empty → create first; selected → connect/copy).
+func (m *Model) listFooterHints() string {
+	if m.mode == modeSearch {
+		if len(m.rows) == 0 {
+			return "无匹配 · 继续输入或 Esc 返回 · t 临时连接 · a 新增配置"
+		}
+		return "输入过滤 · ↑↓ 选择 · Enter 连接 · Esc 返回"
+	}
+	if len(m.rows) == 0 {
+		if strings.TrimSpace(m.filter) != "" {
+			return "无匹配结果 · / 改搜索 · t 临时连接 · a 新增配置 · h 帮助"
+		}
+		return "t 临时连接 · a 新增配置 · h 帮助"
+	}
+	row := m.rows[m.cursor]
+	if row.kind == rowHistory {
+		return "↑↓ 选择 · Enter 连接 · c 复制命令 · p 复制密码 · e 编辑 · h 帮助"
+	}
+	return "↑↓ 选择 · Enter 连接 · c 复制命令 · e 编辑 · d 删除 · h 帮助"
+}
+
+func (m *Model) viewHelp() string {
+	pw := m.panelWidth()
+	if pw > 88 {
+		pw = 88
+	}
+	ph := m.panelMinHeight()
+
+	type binding struct {
+		key, desc string
+	}
+	sections := []struct {
+		title string
+		items []binding
+	}{
+		{"导航", []binding{
+			{"↑ / ↓ 或 k / j", "上下选择"},
+			{"Home / End", "跳到首行 / 末行"},
+			{"/", "搜索过滤"},
+			{"Esc", "退出搜索"},
+		}},
+		{"连接", []binding{
+			{"Enter", "连接选中主机"},
+			{"t", "新建临时连接（不写 ssh config）"},
+			{"c", "复制 SSH 命令到剪贴板"},
+			{"p", "复制已保存密码到剪贴板"},
+		}},
+		{"编辑", []binding{
+			{"a", "新增配置主机"},
+			{"e", "编辑当前条目"},
+			{"d", "删除当前条目"},
+			{"r", "重新加载配置与历史"},
+		}},
+		{"其它", []binding{
+			{"h", "打开 / 关闭本帮助"},
+			{"q", "退出 sshnav"},
+		}},
+	}
+
+	keyStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("117")).Bold(true).Width(18)
+	descStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("快捷键"))
+	b.WriteString("\n")
+	b.WriteString(helpStyle.Render(strings.Repeat("─", pw-8)))
+	b.WriteString("\n")
+	b.WriteString(helpStyle.Render("底部只放常用键，完整说明按 h 查看"))
+	b.WriteString("\n")
+
+	for _, sec := range sections {
+		b.WriteString("\n")
+		b.WriteString(sectionStyle.Render(sec.title))
+		b.WriteString("\n")
+		for _, item := range sec.items {
+			b.WriteString("  ")
+			b.WriteString(keyStyle.Render(item.key))
+			b.WriteString(descStyle.Render(item.desc))
+			b.WriteString("\n")
+		}
+	}
+
+	b.WriteString("\n")
+	b.WriteString(helpStyle.Render("按 h / Esc / q 返回列表"))
+
+	body := b.String()
+	used := lipgloss.Height(body)
+	contentH := ph - 2
+	if contentH < 1 {
+		contentH = used
+	}
+	if gap := contentH - used; gap > 0 {
+		body += strings.Repeat("\n", gap)
+	}
 	return panelStyle(pw, ph).Render(body)
 }
 

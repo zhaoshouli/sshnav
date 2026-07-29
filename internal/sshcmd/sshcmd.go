@@ -9,9 +9,13 @@ import (
 	"strings"
 )
 
+// DefaultConnectTimeoutSec is how long ssh waits for TCP before failing back to the TUI.
+const DefaultConnectTimeoutSec = "12"
+
 // ConfigAlias connects using an SSH config Host alias.
 func ConfigAlias(alias string) *exec.Cmd {
-	return exec.Command("ssh", alias)
+	args := append(connectGuardOpts(false), strings.TrimSpace(alias))
+	return exec.Command("ssh", args...)
 }
 
 // Options for an ad-hoc SSH session.
@@ -51,11 +55,28 @@ func DirectWithPassword(hostName, user, port, identityFile, password string) *Se
 	})
 }
 
+// connectGuardOpts returns ssh options that fail fast on unreachable hosts
+// instead of hanging until the system TCP timeout.
+func connectGuardOpts(passwordAuth bool) []string {
+	opts := []string{
+		"-o", "ConnectTimeout=" + DefaultConnectTimeoutSec,
+		"-o", "ConnectionAttempts=1",
+		"-o", "GSSAPIAuthentication=no",
+	}
+	if passwordAuth {
+		// SSH_ASKPASS_REQUIRE=force also intercepts host-key prompts; auto-accept
+		// new keys so we don't hang feeding the password into that prompt.
+		opts = append(opts, "-o", "StrictHostKeyChecking=accept-new")
+	}
+	return opts
+}
+
 // Connect builds an ssh session from Options.
 func Connect(opt Options) *Session {
-	args := make([]string, 0, 12)
 	pw := opt.Password // keep exact password for sudo; only trim for "is set" checks
 	pwSet := strings.TrimSpace(pw) != ""
+
+	args := connectGuardOpts(pwSet)
 
 	if !pwSet {
 		if id := strings.TrimSpace(opt.IdentityFile); id != "" {
@@ -120,6 +141,55 @@ func Connect(opt Options) *Session {
 	}
 
 	return &Session{Cmd: cmd, Cleanup: cleanup}
+}
+
+// AliasShell returns a pasteable `ssh <alias>` command for config hosts.
+func AliasShell(alias string) string {
+	alias = strings.TrimSpace(alias)
+	if alias == "" {
+		return "ssh"
+	}
+	return "ssh " + shellQuote(alias)
+}
+
+// ShellCommand returns a pasteable ssh command for ad-hoc connections.
+// Password is never embedded; use the separate password clipboard action.
+func ShellCommand(opt Options) string {
+	parts := []string{"ssh"}
+	if id := strings.TrimSpace(opt.IdentityFile); id != "" {
+		parts = append(parts, "-i", shellQuote(expandHome(id)))
+	}
+	if p := strings.TrimSpace(opt.Port); p != "" {
+		parts = append(parts, "-p", p)
+	}
+	target := strings.TrimSpace(opt.HostName)
+	if u := strings.TrimSpace(opt.User); u != "" {
+		target = u + "@" + target
+	}
+	if target != "" {
+		parts = append(parts, shellQuote(target))
+	}
+	return strings.Join(parts, " ")
+}
+
+// shellQuote wraps s for safe pasting into a POSIX shell.
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '-' || r == '_' || r == '.' || r == '/' || r == '~' || r == '@' || r == ':' {
+			continue
+		}
+		safe = false
+		break
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func writeAskPass(password string) (passFile, askPass string, err error) {

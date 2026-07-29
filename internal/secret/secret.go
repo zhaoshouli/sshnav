@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/zhaoshouli/sshnav/internal/datadir"
+	"github.com/zhaoshouli/sshnav/internal/filelock"
 )
 
 const keyFileName = "master.key"
@@ -22,21 +23,31 @@ func KeyPath() (string, error) {
 }
 
 // LoadOrCreateKey loads a 32-byte AES key, creating it if missing.
+// Creation is flock-protected so concurrent sshnav instances share one key.
 func LoadOrCreateKey() ([]byte, error) {
 	path, err := KeyPath()
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
-	if err == nil {
-		if len(data) != 32 {
-			return nil, fmt.Errorf("invalid master key length at %s", path)
-		}
-		return data, nil
-	}
-	if !os.IsNotExist(err) {
+	if key, err := readKey(path); err == nil {
+		return key, nil
+	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
+
+	unlock, err := filelock.Lock(path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	// Another instance may have created the key while we waited for the lock.
+	if key, err := readKey(path); err == nil {
+		return key, nil
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		return nil, err
@@ -44,10 +55,26 @@ func LoadOrCreateKey() ([]byte, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, key, 0o600); err != nil {
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+	if err := os.WriteFile(tmp, key, 0o600); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return nil, err
 	}
 	return key, nil
+}
+
+func readKey(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) != 32 {
+		return nil, fmt.Errorf("invalid master key length at %s", path)
+	}
+	return data, nil
 }
 
 // Encrypt returns base64(nonce|ciphertext) using AES-256-GCM.
