@@ -150,37 +150,15 @@ func (m *Model) setFormErr(s string) tea.Cmd {
 	})
 }
 
-// setConnectErr shows a connection failure tip that auto-clears after 8 seconds.
-func (m *Model) setConnectErr(err error) tea.Cmd {
-	m.errMsg = formatConnectErr(err)
+// setConnectErr shows a connection failure tip that auto-clears after 15 seconds.
+func (m *Model) setConnectErr(err error, detail string) tea.Cmd {
+	m.errMsg = sshcmd.ExplainFailure(detail, err)
 	m.status = ""
 	m.statusID++
 	id := m.statusID
-	return tea.Tick(8*time.Second, func(time.Time) tea.Msg {
+	return tea.Tick(15*time.Second, func(time.Time) tea.Msg {
 		return clearConnectErrMsg{id: id}
 	})
-}
-
-func formatConnectErr(err error) string {
-	if err == nil {
-		return ""
-	}
-	s := err.Error()
-	low := strings.ToLower(s)
-	switch {
-	case strings.Contains(low, "timed out") || strings.Contains(low, "timeout"):
-		return "连接超时（主机无响应或网络不通），已返回列表"
-	case strings.Contains(low, "connection refused"):
-		return "连接被拒绝（端口未开放或 SSH 未启动），已返回列表"
-	case strings.Contains(low, "no route") || strings.Contains(low, "network is unreachable"):
-		return "网络不可达，已返回列表"
-	case strings.Contains(low, "permission denied") || strings.Contains(low, "auth"):
-		return "认证失败（密码/密钥不对），已返回列表"
-	case strings.Contains(low, "exit status 255") || strings.Contains(low, "exit status"):
-		return "连接失败（超时、拒绝或认证失败），已返回列表"
-	default:
-		return "连接失败: " + s
-	}
 }
 
 func (m *Model) reload() error {
@@ -271,7 +249,10 @@ func displayPort(port string) string {
 	return strings.TrimSpace(port)
 }
 
-type sshDoneMsg struct{ err error }
+type sshDoneMsg struct {
+	err    error
+	detail string // captured ssh probe output for actionable tips
+}
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -305,7 +286,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errMsg = ""
 		_ = m.reload()
 		if msg.err != nil {
-			return m, m.setConnectErr(msg.err)
+			return m, m.setConnectErr(msg.err, msg.detail)
 		}
 		return m, m.setStatus("会话已结束")
 	case tea.KeyMsg:
@@ -838,9 +819,14 @@ func (m *Model) copyPassword() tea.Cmd {
 
 func (m *Model) connectRow(row listRow) tea.Cmd {
 	h := m.doc.Hosts[row.cfgIx]
-	c := sshcmd.ConfigAlias(h.ConnectAlias())
+	alias := h.ConnectAlias()
+	c := sshcmd.ConfigAlias(alias)
 	return tea.ExecProcess(c, func(err error) tea.Msg {
-		return sshDoneMsg{err: err}
+		if err == nil {
+			return sshDoneMsg{}
+		}
+		// Interactive ssh only returns exit status; probe again for a readable tip.
+		return sshDoneMsg{err: err, detail: sshcmd.DiagnoseAlias(alias)}
 	})
 }
 
@@ -861,19 +847,27 @@ func (m *Model) connectHistory(e history.Entry) tea.Cmd {
 			return sshDoneMsg{err: fmt.Errorf("sudo -i 需要密码")}
 		}
 	}
-	sess := sshcmd.Connect(sshcmd.Options{
+	opt := sshcmd.Options{
 		HostName:     e.HostName,
 		User:         e.User,
 		Port:         e.Port,
 		IdentityFile: e.IdentityFile,
 		Password:     plain,
 		SudoRoot:     e.SudoRoot,
-	})
+	}
+	sess := sshcmd.Connect(opt)
 	return tea.ExecProcess(sess.Cmd, func(err error) tea.Msg {
+		if err == nil {
+			if sess.Cleanup != nil {
+				sess.Cleanup()
+			}
+			return sshDoneMsg{}
+		}
+		detail := sshcmd.Diagnose(opt)
 		if sess.Cleanup != nil {
 			sess.Cleanup()
 		}
-		return sshDoneMsg{err: err}
+		return sshDoneMsg{err: err, detail: detail}
 	})
 }
 
