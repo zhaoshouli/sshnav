@@ -2,6 +2,7 @@ package sshcmd
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -10,6 +11,37 @@ import (
 )
 
 var reHostKeyFor = regexp.MustCompile(`(?i)Host key for ([^\s]+) has changed`)
+
+// sshFailureExitCode is what ssh itself returns for its own errors. Any other
+// non-zero code is the remote command's / login shell's exit status.
+const sshFailureExitCode = 255
+
+// ExitCode returns the process exit code, or -1 when unavailable.
+func ExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return -1
+}
+
+// IsConnectionError reports whether ssh itself failed (bad host key, timeout,
+// auth, …) rather than the remote shell exiting with a non-zero status.
+// `exit 1` in a remote shell must not be reported as a connection problem.
+func IsConnectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	code := ExitCode(err)
+	if code < 0 {
+		// Not an exit status (e.g. ssh binary missing) — treat as our failure.
+		return true
+	}
+	return code == sshFailureExitCode
+}
 
 // DiagnoseAlias runs a non-interactive probe against a config Host alias
 // and returns ssh stderr/stdout for ExplainFailure.
@@ -36,10 +68,15 @@ func Diagnose(opt Options) string {
 		defer sess.Cleanup()
 	}
 	args := append([]string{}, sess.Cmd.Args[1:]...)
-	args = append([]string{
-		"-o", "BatchMode=yes",
-		"-o", "NumberOfPasswordPrompts=0",
-	}, args...)
+	if strings.TrimSpace(opt.Password) == "" {
+		// Without a stored password there is nothing to answer a prompt with.
+		// With one, Connect already wires SSH_ASKPASS, and BatchMode would
+		// disable password auth and produce a bogus "Permission denied".
+		args = append([]string{
+			"-o", "BatchMode=yes",
+			"-o", "NumberOfPasswordPrompts=0",
+		}, args...)
+	}
 	args = append(args, "true")
 	cmd := exec.Command("ssh", args...)
 	cmd.Env = sess.Cmd.Env

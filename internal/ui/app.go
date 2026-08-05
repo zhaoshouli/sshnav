@@ -250,8 +250,9 @@ func displayPort(port string) string {
 }
 
 type sshDoneMsg struct {
-	err    error
-	detail string // captured ssh probe output for actionable tips
+	err        error
+	detail     string // captured ssh probe output for actionable tips
+	remoteExit int    // remote shell / command exit status when not an ssh failure
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -287,6 +288,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		_ = m.reload()
 		if msg.err != nil {
 			return m, m.setConnectErr(msg.err, msg.detail)
+		}
+		if msg.remoteExit > 0 {
+			return m, m.setStatus(fmt.Sprintf("会话已结束（远端退出码 %d）", msg.remoteExit))
 		}
 		return m, m.setStatus("会话已结束")
 	case tea.KeyMsg:
@@ -822,8 +826,8 @@ func (m *Model) connectRow(row listRow) tea.Cmd {
 	alias := h.ConnectAlias()
 	c := sshcmd.ConfigAlias(alias)
 	return tea.ExecProcess(c, func(err error) tea.Msg {
-		if err == nil {
-			return sshDoneMsg{}
+		if !sshcmd.IsConnectionError(err) {
+			return sshDoneMsg{remoteExit: sshcmd.ExitCode(err)}
 		}
 		// Interactive ssh only returns exit status; probe again for a readable tip.
 		return sshDoneMsg{err: err, detail: sshcmd.DiagnoseAlias(alias)}
@@ -857,11 +861,11 @@ func (m *Model) connectHistory(e history.Entry) tea.Cmd {
 	}
 	sess := sshcmd.Connect(opt)
 	return tea.ExecProcess(sess.Cmd, func(err error) tea.Msg {
-		if err == nil {
+		if !sshcmd.IsConnectionError(err) {
 			if sess.Cleanup != nil {
 				sess.Cleanup()
 			}
-			return sshDoneMsg{}
+			return sshDoneMsg{remoteExit: sshcmd.ExitCode(err)}
 		}
 		detail := sshcmd.Diagnose(opt)
 		if sess.Cleanup != nil {
@@ -915,6 +919,14 @@ var (
 	shimmerFgHot = mustColor("#FFFFFF")
 	shimmerBgDim = mustColor("#3B2A7A")
 	shimmerBgHot = mustColor("#6D4AD8")
+
+	// Gemini-like brand gradient: blue → violet → magenta → pink.
+	brandStops = []colorful.Color{
+		mustColor("#4C8BF5"),
+		mustColor("#7B6CF6"),
+		mustColor("#C084FC"),
+		mustColor("#F472B6"),
+	}
 )
 
 func mustColor(hex string) colorful.Color {
@@ -923,6 +935,61 @@ func mustColor(hex string) colorful.Color {
 		return colorful.Color{R: 1, G: 1, B: 1}
 	}
 	return c
+}
+
+// brandBanner is the compact 2-line block wordmark for "sshnav".
+var brandBanner = []string{
+	"█▀▀ █▀▀ █░█ █▄░█ ▄▀█ █░█",
+	"▄██ ▄██ █▀█ █░▀█ █▀█ ▀▄▀",
+}
+
+// renderBrandName draws a large, readable Gemini-style gradient wordmark.
+func renderBrandName() string {
+	width := 0
+	for _, line := range brandBanner {
+		if w := runewidth.StringWidth(line); w > width {
+			width = w
+		}
+	}
+	if width < 1 {
+		width = 1
+	}
+	lines := make([]string, len(brandBanner))
+	for li, line := range brandBanner {
+		var b strings.Builder
+		col := 0
+		for _, r := range line {
+			w := runewidth.RuneWidth(r)
+			if w < 1 {
+				w = 1
+			}
+			t := (float64(col) + float64(w)/2) / float64(width)
+			c := brandColorAt(t)
+			b.WriteString(lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color(c.Hex())).
+				Render(string(r)))
+			col += w
+		}
+		lines[li] = b.String()
+	}
+	return strings.Join(lines, "\n")
+}
+
+func brandColorAt(t float64) colorful.Color {
+	if t <= 0 {
+		return brandStops[0]
+	}
+	if t >= 1 {
+		return brandStops[len(brandStops)-1]
+	}
+	scaled := t * float64(len(brandStops)-1)
+	i := int(scaled)
+	if i >= len(brandStops)-1 {
+		return brandStops[len(brandStops)-1]
+	}
+	frac := scaled - float64(i)
+	return brandStops[i].BlendRgb(brandStops[i+1], frac)
 }
 
 // renderShimmer draws a soft gaussian light sweep across the selected row,
@@ -1114,11 +1181,13 @@ func (m *Model) viewList() string {
 	}
 
 	var b strings.Builder
-	title := lipgloss.JoinHorizontal(lipgloss.Top,
-		titleStyle.Render("sshnav"),
-		helpStyle.Render("  "+truncate(m.configPath, innerW-8)),
-	)
-	b.WriteString(title)
+	brand := renderBrandName()
+	metaW := innerW - runewidth.StringWidth(brandBanner[1]) - 4
+	if metaW < 16 {
+		metaW = 16
+	}
+	meta := helpStyle.Render("SSH Navigator\n" + truncate(m.configPath, metaW))
+	b.WriteString(lipgloss.JoinHorizontal(lipgloss.Bottom, brand, "  ", meta))
 	b.WriteString("\n")
 	b.WriteString(helpStyle.Render(strings.Repeat("─", innerW)))
 	b.WriteString("\n")
